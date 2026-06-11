@@ -8,6 +8,8 @@ import argparse
 import base64
 import json
 import ssl
+import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from statistics import mean
@@ -339,6 +341,81 @@ INDEX_HTML = r"""<!doctype html>
 """
 
 
+VIEWER_HTML = r"""<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitor ALPR</title>
+  <style>
+    :root { color-scheme: dark; --bg: #101216; --panel: #191d23; --text: #f5f7fb; --muted: #aab2c0; --accent: #25d366; --danger: #ff6b6b; --line: #303743; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font-family: Arial, Helvetica, sans-serif; }
+    main { width: min(1280px, 100%); margin: 0 auto; padding: 16px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+    h1 { margin: 0; font-size: clamp(24px, 4vw, 40px); line-height: 1.05; }
+    #status { color: var(--muted); font-size: 14px; text-align: right; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
+    .screen { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #050608; aspect-ratio: 16 / 9; display: grid; place-items: center; }
+    #frame { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .plate { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 16px; }
+    .label { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+    #plate { min-height: 64px; display: flex; align-items: center; overflow-wrap: anywhere; font-size: clamp(36px, 7vw, 58px); font-weight: 800; letter-spacing: 0; }
+    #confidence { min-height: 22px; color: var(--muted); font-size: 15px; }
+    #error { color: var(--danger); min-height: 20px; margin-top: 12px; font-size: 14px; }
+    @media (max-width: 900px) { main { padding: 12px; } header { align-items: flex-start; } .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Monitor ALPR</h1>
+      <div id="status">aguardando celular</div>
+    </header>
+    <section class="layout">
+      <div class="screen"><img id="frame" alt="transmissao da camera do celular"></div>
+      <aside class="plate">
+        <div class="label">Placa</div>
+        <div id="plate">--</div>
+        <div id="confidence"></div>
+        <div id="error"></div>
+      </aside>
+    </section>
+  </main>
+  <script>
+    const frame = document.getElementById("frame");
+    const plate = document.getElementById("plate");
+    const confidence = document.getElementById("confidence");
+    const statusEl = document.getElementById("status");
+    const errorEl = document.getElementById("error");
+    let lastTimestamp = 0;
+    function bestPlate(results) { return results.filter((item) => item.text).sort((a, b) => (b.confidence || 0) - (a.confidence || 0))[0]; }
+    async function refresh() {
+      try {
+        const response = await fetch("/api/latest", { cache: "no-store" });
+        if (!response.ok) throw new Error("Falha ao buscar imagem");
+        const data = await response.json();
+        if (!data.image) { statusEl.textContent = "aguardando celular"; return; }
+        if (data.timestamp !== lastTimestamp) { lastTimestamp = data.timestamp; frame.src = data.image; }
+        const age = Math.max(0, (Date.now() / 1000) - data.timestamp);
+        statusEl.textContent = age > 3 ? "sem atualizacao recente" : "ao vivo";
+        const found = bestPlate(data.results || []);
+        if (found) { plate.textContent = found.text; confidence.textContent = `${Math.round((found.confidence || 0) * 100)}%`; }
+        else { plate.textContent = "--"; confidence.textContent = ""; }
+        errorEl.textContent = "";
+      } catch (err) {
+        statusEl.textContent = "erro";
+        errorEl.textContent = err.message || "Erro ao atualizar monitor";
+      }
+    }
+    refresh();
+    window.setInterval(refresh, 350);
+  </script>
+</body>
+</html>
+"""
+
+
 def _result_to_dict(result: ALPRResult) -> dict[str, Any]:
     bbox = result.detection.bounding_box
     ocr = result.ocr
@@ -375,13 +452,24 @@ def _encode_jpeg_data_url(frame: np.ndarray) -> str:
 
 class RealtimeRequestHandler(BaseHTTPRequestHandler):
     alpr: ALPR
+    latest_lock = threading.Lock()
+    latest_payload: dict[str, Any] = {"image": None, "results": [], "timestamp": 0.0}
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path in {"/", "/index.html"}:
             self._send_html(INDEX_HTML)
             return
+        if self.path in {"/viewer", "/viewer.html"}:
+            self._send_html(VIEWER_HTML)
+            return
         if self.path == "/health":
             self._send_json({"status": "ok"})
+            return
+        if self.path == "/api/latest":
+            handler_type = type(self)
+            with handler_type.latest_lock:
+                payload = handler_type.latest_payload.copy()
+            self._send_json(payload)
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -401,12 +489,15 @@ class RealtimeRequestHandler(BaseHTTPRequestHandler):
             payload = json.loads(body)
             frame = _decode_data_url(payload["image"])
             drawn = self.alpr.draw_predictions(frame)
-            self._send_json(
-                {
-                    "image": _encode_jpeg_data_url(drawn.image),
-                    "results": [_result_to_dict(result) for result in drawn.results],
-                }
-            )
+            response_payload = {
+                "image": _encode_jpeg_data_url(drawn.image),
+                "results": [_result_to_dict(result) for result in drawn.results],
+                "timestamp": time.time(),
+            }
+            handler_type = type(self)
+            with handler_type.latest_lock:
+                handler_type.latest_payload = response_payload
+            self._send_json(response_payload)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
